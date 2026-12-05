@@ -94,6 +94,12 @@ QT_QPA_PLATFORM=offscreen python3 dashboard/wallpaper_dashboard.py --check
 
 8 built-in: Default, GitHub Dark, Dracula, Nord, Catppuccin Mocha, Tokyo Night, Gruvbox, Rose Pine. Select from filter bar.
 
+## Screenshots
+
+| Gallery view | Detail pane |
+|--------------|-------------|
+| ![Gallery](docs/screenshots/dashboard-main.png) | ![Detail](docs/screenshots/dashboard-detail.png) |
+
 ## License
 
 MIT
