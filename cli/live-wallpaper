@@ -1,0 +1,463 @@
+#!/usr/bin/env bash
+# Manage the active Wallpaper Engine live wallpaper.
+set -euo pipefail
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/linux-wallpaperengine"
+SELECTION_FILE="$CONFIG_DIR/selected-wallpaper"
+FPS_FILE="$CONFIG_DIR/wallpaper-fps"
+AUDIO_FILE="$CONFIG_DIR/wallpaper-audio"
+CONFIG_LOCK="$CONFIG_DIR/.config.lock"
+LOCK_FD=""
+if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -d "$XDG_RUNTIME_DIR" ] && [ ! -L "$XDG_RUNTIME_DIR" ]; then
+    CONTROL_FILE="$XDG_RUNTIME_DIR/lwe-control"
+else
+    CONTROL_DIR="/tmp/lwe-control-dir-$(id -u)"
+    if [ -L "$CONTROL_DIR" ] || { [ -e "$CONTROL_DIR" ] && [ ! -d "$CONTROL_DIR" ]; }; then
+        printf 'Refusing unusable control directory: %s\n' "$CONTROL_DIR" >&2
+        exit 1
+    fi
+    mkdir -p "$CONTROL_DIR"
+    chmod 0700 "$CONTROL_DIR"
+    CONTROL_FILE="$CONTROL_DIR/control"
+fi
+if [ -L "$CONTROL_FILE" ]; then
+    printf 'Refusing symlinked control file: %s\n' "$CONTROL_FILE" >&2
+    exit 1
+fi
+WORKSHOP_DIR="$HOME/.steam/steam/steamapps/workshop/content/431960"
+SERVICE="linux-wallpaperengine.service"
+DEFAULT_FPS=30
+DEFAULT_VOLUME=15
+# Engine uses 0-128; UI uses 0-100
+VOLUME_UI_MAX=100
+VOLUME_ENGINE_MAX=128
+
+usage() {
+    cat <<'EOF'
+Usage:
+  live-wallpaper list              List your Workshop wallpapers (id + title)
+  live-wallpaper current           Show selected wallpaper and its FPS
+  live-wallpaper set <id> [fps]    Select a wallpaper, optionally set its FPS
+  live-wallpaper fps <fps>         Set FPS for the current wallpaper
+  live-wallpaper fps <id> <fps>    Set FPS for a specific wallpaper
+  live-wallpaper fps <id> default  Remove a wallpaper's FPS override
+  live-wallpaper fps list          Show all FPS overrides
+  live-wallpaper fps get <id>      Print the effective FPS for a wallpaper
+  live-wallpaper audio <id> set <on|off> <0-100>
+                                   Set mute state and volume for a wallpaper
+  live-wallpaper audio <id> mute <on|off>
+                                   Mute or unmute a wallpaper, keeping its volume
+  live-wallpaper audio <id> volume <0-100>
+                                   Set a wallpaper's volume, keeping its mute state
+  live-wallpaper audio list        Show all audio overrides
+  live-wallpaper audio state <id>  Print the saved audio state for a wallpaper
+  live-wallpaper start             Start the wallpaper service
+  live-wallpaper stop              Stop the wallpaper service
+  live-wallpaper status            Show service status
+
+FPS must be 1-240. With no override a wallpaper runs at 30 fps.
+Audio changes apply live to the running engine; the wallpaper does not restart.
+Examples:
+  live-wallpaper set <WORKSHOP_ID> 24
+  live-wallpaper fps 24
+  live-wallpaper fps <WORKSHOP_ID> default
+EOF
+}
+
+wallpaper_title() {
+    local project_json="$1"
+    python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("title", "Untitled"))' "$project_json" 2>/dev/null || printf 'Untitled'
+}
+
+selected_id() {
+    [ -s "$SELECTION_FILE" ] || return 1
+    cat "$SELECTION_FILE"
+}
+
+valid_fps() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 1 ] && [ "$1" -le 240 ]
+}
+
+valid_wallpaper_id() {
+    local id="$1"
+    [ -n "$id" ] || return 1
+    if [[ "$id" =~ ^[0-9]+$ ]]; then
+        [ -d "$WORKSHOP_DIR/$id" ]
+        return
+    fi
+    [ -d "$id" ]
+}
+
+# Serialize config writers; the fd closes at process exit, so no explicit unlock.
+lock_config() {
+    mkdir -p "$CONFIG_DIR"
+    exec {LOCK_FD}>"$CONFIG_LOCK"
+    flock -x "$LOCK_FD"
+}
+
+fps_for() {
+    local id="$1" value=""
+    if [ -f "$FPS_FILE" ]; then
+        value="$(awk -F= -v k="$id" '
+            { gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2) }
+            $1 == k { print $2; exit }
+        ' "$FPS_FILE" 2>/dev/null || true)"
+    fi
+    if valid_fps "$value"; then
+        printf '%s' "$value"
+    else
+        printf '%s' "$DEFAULT_FPS"
+    fi
+}
+
+write_fps() {
+    local key="$1" value="$2" tmp
+    if ! valid_fps "$value"; then
+        printf 'FPS must be a number from 1 to 240 (got %s)\n' "$value" >&2
+        return 1
+    fi
+    lock_config
+    [ -f "$FPS_FILE" ] || : >"$FPS_FILE"
+    tmp="${FPS_FILE}.tmp.$$"
+    awk -v k="$key" -v v="$value" -F= 'BEGIN { OFS="=" }
+        { gsub(/^[ \t]+|[ \t]+$/, "", $1) }
+        $1 == k && !done { print k, v; done=1; next }
+        { print }
+        END { if (!done) print k, v }
+    ' "$FPS_FILE" >"$tmp"
+    mv "$tmp" "$FPS_FILE"
+}
+
+remove_fps() {
+    local key="$1" tmp
+    [ -f "$FPS_FILE" ] || return 0
+    lock_config
+    tmp="${FPS_FILE}.tmp.$$"
+    awk -v k="$key" -F= '
+        { gsub(/^[ \t]+|[ \t]+$/, "", $1) }
+        $1 != k { print }
+    ' "$FPS_FILE" >"$tmp"
+    mv "$tmp" "$FPS_FILE"
+}
+
+# Convert UI 0-100 to engine 0-128
+ui_to_engine_volume() {
+    local ui_vol="$1"
+    # Round: (ui_vol * 128 + 50) / 100
+    echo $(( (ui_vol * VOLUME_ENGINE_MAX + VOLUME_UI_MAX / 2) / VOLUME_UI_MAX ))
+}
+
+# Convert engine 0-128 to UI 0-100
+engine_to_ui_volume() {
+    local eng_vol="$1"
+    echo $(( (eng_vol * VOLUME_UI_MAX + VOLUME_ENGINE_MAX / 2) / VOLUME_ENGINE_MAX ))
+}
+
+valid_volume_ui() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 0 ] && [ "$1" -le "$VOLUME_UI_MAX" ]
+}
+
+# Engine-scale validation (0-128)
+valid_volume() {
+    [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -ge 0 ] && [ "$1" -le "$VOLUME_ENGINE_MAX" ]
+}
+
+write_audio() {
+    local key="$1" state="$2" volume_ui="$3" tmp volume_eng
+    if ! valid_volume_ui "$volume_ui"; then
+        printf 'Volume must be a number from 0 to %s (got %s)\n' "$VOLUME_UI_MAX" "$volume_ui" >&2
+        return 1
+    fi
+    volume_eng=$(ui_to_engine_volume "$volume_ui")
+    case "$state" in
+        on|muted)   state=muted ;;
+        off|unmuted) state=unmuted ;;
+        *) printf 'Audio state must be on, off, muted or unmuted (got %s)\n' "$state" >&2; return 1 ;;
+    esac
+    lock_config
+    [ -f "$AUDIO_FILE" ] || : >"$AUDIO_FILE"
+    tmp="${AUDIO_FILE}.tmp.$$"
+    awk -v k="$key" -v v="$state:$volume_eng" -F= 'BEGIN { OFS="=" }
+        { gsub(/^[ \t]+|[ \t]+$/, "", $1) }
+        $1 == k && !done { print k, v; done=1; next }
+        { print }
+        END { if (!done) print k, v }
+    ' "$AUDIO_FILE" >"$tmp"
+    mv "$tmp" "$AUDIO_FILE"
+}
+
+read_audio_state() {
+    local key="$1" value="" state volume_eng volume_ui
+    if [ -f "$AUDIO_FILE" ]; then
+        value="$(awk -F= -v k="$key" '
+            { gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2) }
+            $1 == k { print $2; exit }
+        ' "$AUDIO_FILE" 2>/dev/null || true)"
+    fi
+    if [[ "$value" =~ ^(muted|unmuted):([0-9]+)$ ]]; then
+        state="${BASH_REMATCH[1]}"
+        volume_eng="${BASH_REMATCH[2]}"
+        if valid_volume "$volume_eng"; then
+            volume_ui=$(engine_to_ui_volume "$volume_eng")
+            printf '%s:%s' "$state" "$volume_ui"
+            return
+        fi
+    fi
+    # Default: unmuted at DEFAULT_VOLUME (engine scale) -> convert to UI
+    volume_ui=$(engine_to_ui_volume "$DEFAULT_VOLUME")
+    printf 'unmuted:%s' "$volume_ui"
+}
+
+engine_pids() {
+    # The launcher forks one engine per active monitor. Its children are the
+    # only desktop renderers, so a manual preview never receives our hotswap.
+    local main
+    main="$(systemctl --user show -p MainPID --value "$SERVICE" 2>/dev/null || true)"
+    if [ -z "$main" ] || [ "$main" = 0 ]; then
+        return 0
+    fi
+    pgrep -P "$main" 2>/dev/null || true
+}
+
+apply_audio_live() {
+    local key="$1" state="$2" volume_ui="$3" current pids="" volume_eng sent applied=0
+    current="$(cat "$SELECTION_FILE" 2>/dev/null || true)"
+    [ "$current" = "$key" ] || return 0
+    pids="$(engine_pids)"
+    if [ -z "$pids" ]; then
+        printf 'Saved for %s (engine not running; start with: live-wallpaper start)\n' "$key"
+        return 0
+    fi
+    volume_eng=$(ui_to_engine_volume "$volume_ui")
+    if [ "$state" = muted ]; then
+        sent=0
+    else
+        sent="$volume_eng"
+    fi
+    printf 'volume=%s\n' "$sent" >"$CONTROL_FILE"
+    local pid
+    for pid in $pids; do
+        if kill -USR1 "$pid" 2>/dev/null; then
+            applied=$((applied + 1))
+        fi
+    done
+    if [ "$applied" -gt 0 ]; then
+        if [ "$state" = muted ]; then
+            printf 'Applied live to %s: muted at volume 0 (stored %s; no restart)\n' "$key" "$volume"
+        else
+            printf 'Applied live to %s: %s at volume %s (no restart)\n' "$key" "$state" "$volume"
+        fi
+    else
+        printf 'Saved for %s (engine did not accept the hotswap signal)\n' "$key"
+    fi
+}
+
+audio_command() {
+    local id="$1" action="${2:-}" a="${3:-}" b="${4:-}" current state volume value
+    if ! valid_wallpaper_id "$id"; then
+        printf 'No wallpaper with id or path %s. Run: live-wallpaper list\n' "$id" >&2
+        return 1
+    fi
+    current="$(read_audio_state "$id")"
+    state="${current%%:*}"
+    volume="${current##*:}"
+    case "$action" in
+        set)
+            write_audio "$id" "$a" "$b" || return 1
+            ;;
+        mute)
+            write_audio "$id" "$a" "$volume" || return 1
+            ;;
+        volume)
+            write_audio "$id" "$state" "$a" || return 1
+            ;;
+        *) usage >&2; return 1 ;;
+    esac
+    value="$(read_audio_state "$id")"
+    state="${value%%:*}"
+    volume="${value##*:}"
+    if [ "$state" = muted ]; then
+        printf 'Saved %s audio as muted at stored volume %s\n' "$id" "$volume"
+    else
+        printf 'Saved %s audio as unmuted at volume %s\n' "$id" "$volume"
+    fi
+    apply_audio_live "$id" "$state" "$volume"
+}
+
+list_audio() {
+    if [ ! -s "$AUDIO_FILE" ]; then
+        default_ui=$(engine_to_ui_volume "$DEFAULT_VOLUME")
+        printf 'No audio overrides (all wallpapers use volume %s, unmuted)\n' "$default_ui"
+        return 0
+    fi
+    awk -F= -v ui_max="$VOLUME_UI_MAX" -v eng_max="$VOLUME_ENGINE_MAX" '
+        { gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2) }
+        $1 != "" && $1 !~ /^#/ {
+            split($2, a, ":");
+            state=a[1]; vol_eng=a[2];
+            vol_ui = int((vol_eng * ui_max + eng_max/2) / eng_max);
+            printf "%-12s  %s:%s\n", $1, state, vol_ui
+        }
+    ' "$AUDIO_FILE"
+}
+
+restart_if_current() {
+    local key="$1" note="${2:-}" current
+    current="$(cat "$SELECTION_FILE" 2>/dev/null || true)"
+    [ "$current" = "$key" ] || return 0
+    if systemctl --user is-active --quiet "$SERVICE"; then
+        systemctl --user restart "$SERVICE"
+        if [ -n "$note" ]; then
+            printf 'Applied: %s at %s fps, %s\n' "$key" "$(fps_for "$key")" "$note"
+        else
+            printf 'Applied: %s at %s fps\n' "$key" "$(fps_for "$key")"
+        fi
+    else
+        printf 'Saved for %s (service not running; start with: live-wallpaper start)\n' "$key"
+    fi
+}
+
+list_wallpapers() {
+    local project_json id
+    for project_json in "$WORKSHOP_DIR"/*/project.json; do
+        [ -f "$project_json" ] || continue
+        id="$(basename "$(dirname "$project_json")")"
+        printf '%-12s  %s\n' "$id" "$(wallpaper_title "$project_json")"
+    done | sort -k2
+}
+
+list_fps() {
+    if [ ! -s "$FPS_FILE" ]; then
+        printf 'No FPS overrides (all wallpapers use %s fps)\n' "$DEFAULT_FPS"
+        return 0
+    fi
+    awk -F= '
+        { gsub(/^[ \t]+|[ \t]+$/, "", $1); gsub(/^[ \t]+|[ \t]+$/, "", $2) }
+        $1 != "" && $1 !~ /^#/ { printf "%-12s  %s fps\n", $1, $2 }
+    ' "$FPS_FILE"
+}
+
+current_wallpaper() {
+    if [ ! -s "$SELECTION_FILE" ]; then
+        printf 'No wallpaper selected. Use: live-wallpaper set <id>\n'
+        return 1
+    fi
+    local id
+    id="$(cat "$SELECTION_FILE")"
+    if [ -f "$WORKSHOP_DIR/$id/project.json" ]; then
+        printf '%s  %s  [%s fps]\n' "$id" "$(wallpaper_title "$WORKSHOP_DIR/$id/project.json")" "$(fps_for "$id")"
+    else
+        printf '%s  (custom path)  [%s fps]\n' "$id" "$(fps_for "$id")"
+    fi
+}
+
+set_wallpaper() {
+    local selection="$1" fps="${2:-}"
+    if [[ "$selection" =~ ^[0-9]+$ ]]; then
+        if [ ! -d "$WORKSHOP_DIR/$selection" ]; then
+            printf 'No Workshop wallpaper with id %s. Run: live-wallpaper list\n' "$selection" >&2
+            return 1
+        fi
+    elif [ ! -d "$selection" ]; then
+        printf 'Not a wallpaper directory: %s\n' "$selection" >&2
+        return 1
+    else
+        # The engine cds to its own directory, so a relative path would break there.
+        selection="$(cd "$selection" && pwd -P)"
+    fi
+
+    if [ -n "$fps" ]; then
+        write_fps "$selection" "$fps" || return 1
+    fi
+
+    mkdir -p "$CONFIG_DIR"
+    printf '%s\n' "$selection" >"$SELECTION_FILE"
+
+    if systemctl --user is-active --quiet "$SERVICE"; then
+        systemctl --user restart "$SERVICE"
+        printf 'Applied: %s at %s fps\n' "$selection" "$(fps_for "$selection")"
+    else
+        printf 'Saved: %s at %s fps (service not running; start it with: live-wallpaper start)\n' "$selection" "$(fps_for "$selection")"
+    fi
+}
+
+set_fps_command() {
+    local key="$1" value="$2"
+    if ! valid_wallpaper_id "$key"; then
+        printf 'No wallpaper with id or path %s. Run: live-wallpaper list\n' "$key" >&2
+        return 1
+    fi
+    if [ "$value" = "default" ]; then
+        remove_fps "$key"
+        printf 'Removed FPS override for %s (back to %s)\n' "$key" "$DEFAULT_FPS"
+    else
+        write_fps "$key" "$value" || return 1
+        printf 'Set %s to %s fps\n' "$key" "$value"
+    fi
+    restart_if_current "$key"
+}
+
+case "${1:-}" in
+    list)    list_wallpapers ;;
+    current) current_wallpaper ;;
+    set)
+        case $# in
+            2) set_wallpaper "$2" ;;
+            3) set_wallpaper "$2" "$3" ;;
+            *) usage >&2; exit 1 ;;
+        esac
+        ;;
+    fps)
+        case "${2:-}" in
+            list)
+                [ $# -eq 2 ] || { usage >&2; exit 1; }
+                list_fps
+                ;;
+            get)
+                [ $# -eq 3 ] || { usage >&2; exit 1; }
+                fps_for "$3"
+                ;;
+            *)
+                if [ $# -eq 2 ]; then
+                    id="$(selected_id)" || { printf 'No wallpaper selected. Use: live-wallpaper set <id>\n' >&2; exit 1; }
+                    set_fps_command "$id" "$2"
+                elif [ $# -eq 3 ]; then
+                    set_fps_command "$2" "$3"
+                else
+                    usage >&2
+                    exit 1
+                fi
+                ;;
+        esac
+        ;;
+    audio)
+        case "${2:-}" in
+            list)
+                [ $# -eq 2 ] || { usage >&2; exit 1; }
+                list_audio
+                ;;
+            state)
+                [ $# -eq 3 ] || { usage >&2; exit 1; }
+                read_audio_state "$3"
+                ;;
+            *)
+                case "${3:-}" in
+                    set)
+                        [ $# -eq 5 ] || { usage >&2; exit 1; }
+                        audio_command "$2" "$3" "$4" "$5"
+                        ;;
+                    mute|volume)
+                        [ $# -eq 4 ] || { usage >&2; exit 1; }
+                        audio_command "$2" "$3" "$4"
+                        ;;
+                    *) usage >&2; exit 1 ;;
+                esac
+                ;;
+        esac
+        ;;
+    start)   systemctl --user start "$SERVICE" ;;
+    stop)    systemctl --user stop "$SERVICE" ;;
+    status)  systemctl --user status "$SERVICE" --no-pager ;;
+    -h|--help|help|'') usage ;;
+    *)       usage >&2; exit 1 ;;
+esac

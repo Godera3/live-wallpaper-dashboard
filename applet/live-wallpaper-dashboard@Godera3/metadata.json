@@ -1,0 +1,9 @@
+{
+    "uuid": "live-wallpaper-dashboard@Godera3",
+    "name": "Live Wallpaper Dashboard",
+    "description": "Panel indicator for the Live Wallpaper Dashboard: click to open or raise it, right-click for wallpaper and service actions.",
+    "icon": "preferences-desktop-wallpaper",
+    "max-instances": 1,
+    "version": "1.0",
+    "author": "Godera3"
+}
